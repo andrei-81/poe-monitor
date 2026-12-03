@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="icon" href="data:,">
+    <title>Моніторинг Полтаваобленерго</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        .compact-slot-td {
+            position: relative;
+            min-width: 34px;
+            height: 36px;
+            padding: 2px 3px;
+            border: 1px solid rgba(15, 23, 42, 0.45);
+            text-align: center;
+            vertical-align: middle;
+            user-select: none;
+            transition: opacity 0.2s ease;
+        }
+        .compact-slot-td.hour-start {
+            border-left: 3px solid #0f172a;
+        }
+        .compact-slot-td.past-slot {
+            opacity: 0.38;
+            filter: grayscale(25%) brightness(0.75);
+        }
+        .compact-slot-td.current-slot {
+            outline: 2px solid #0284c7;
+            outline-offset: -2px;
+            z-index: 2;
+        }
+        .slot-time-box {
+            display: inline-flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            line-height: 1.05;
+            color: #090d16;
+            font-weight: 800;
+            background-color: rgba(255, 255, 255, 0.28);
+            border-radius: 3px;
+            padding: 1px 4px;
+        }
+        .slot-h {
+            font-size: 10px;
+            font-weight: 800;
+        }
+        .slot-m {
+            font-size: 9px;
+            font-weight: 700;
+        }
+    </style>
+</head>
+<body class="bg-slate-900 text-slate-100 p-4 min-h-screen flex flex-col gap-4">
+
+    <div class="w-full bg-slate-800 p-5 rounded-2xl shadow-xl flex flex-col flex-grow border border-slate-700">
+        <div class="flex flex-wrap justify-between items-center gap-2 mb-4">
+            <div class="flex items-center gap-3">
+                <h1 class="text-lg font-bold text-emerald-400">Графік Полтаваобленерго</h1>
+                <span id="status" class="text-xs px-2.5 py-1 rounded bg-slate-700 text-slate-300">Очікування...</span>
+            </div>
+            <div class="flex items-center gap-2">
+                <button id="toggle-queues-btn" type="button" onclick="toggleQueues()" class="bg-slate-700 hover:bg-slate-600 px-3.5 py-1.5 rounded-lg text-sm font-medium transition text-slate-200 border border-slate-600">
+                    Показати все
+                </button>
+                <button type="button" onclick="loadAll()" class="bg-emerald-600 hover:bg-emerald-500 px-4 py-1.5 rounded-lg text-sm font-medium transition shadow-lg shadow-emerald-900/20">
+                    Оновити все
+                </button>
+            </div>
+        </div>
+
+        <div id="content" class="w-full overflow-x-auto text-sm text-slate-300 bg-slate-900/50 p-4 rounded-xl flex-grow border border-slate-700">
+            Завантаження графіка...
+        </div>
+    </div>
+
+    <div class="w-full bg-slate-800 p-5 rounded-2xl shadow-xl border border-slate-700">
+        <div class="flex flex-wrap justify-between items-center gap-2 mb-3">
+            <div class="flex items-center gap-3">
+                <h2 class="text-lg font-bold text-sky-400">Статус за адресою</h2>
+                <span id="addr-status" class="text-xs px-2.5 py-1 rounded bg-slate-700 text-slate-300">Очікування...</span>
+            </div>
+            <button type="button" onclick="loadAddressInfo()" class="text-xs bg-slate-700 hover:bg-slate-600 px-3 py-1.5 rounded-lg transition text-slate-200">
+                Оновити адресу
+            </button>
+        </div>
+
+        <div id="addr-content" class="w-full text-sm text-slate-200 bg-slate-900/60 p-4 rounded-xl border border-slate-700/80 min-h-[52px]">
+            Завантаження даних по адресі...
+        </div>
+    </div>
+
+    <script>
+        const ADDR_CACHE_KEY = 'poe_address_cache_v2';
+        let rawScheduleHtml = '';
+        let showAllQueues = false;
+
+        async function fetchWithTimeout(url, options, timeout) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), timeout || 6000);
+            try {
+                return await fetch(url, Object.assign({}, options, { signal: controller.signal }));
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        function getNowMinutes() {
+            const now = new Date();
+            return now.getHours() * 60 + now.getMinutes();
+        }
+
+        function formatMinutesLabel(totalMin) {
+            const h = Math.floor(totalMin / 60);
+            const m = totalMin % 60;
+            return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+        }
+
+        function slotTimeParts(slotIndex) {
+            const startMin = slotIndex * 30;
+            const endMin = startMin + 30;
+            const sh = Math.floor(startMin / 60) % 24;
+            const sm = startMin % 60;
+            return {
+                startMin,
+                endMin,
+                h: String(sh).padStart(2, '0'),
+                m: String(sm).padStart(2, '0'),
+                startStr: `${String(sh).padStart(2, '0')}:${String(sm).padStart(2, '0')}`,
+                endStr: formatMinutesLabel(endMin)
+            };
+        }
+
+        function inferStatusColor(cell, tempContainer) {
+            const inlineBg = cell.style && cell.style.backgroundColor ? cell.style.backgroundColor.trim() : '';
+            if (inlineBg && inlineBg !== 'transparent' && inlineBg !== 'rgba(0, 0, 0, 0)') {
+                return { bg: inlineBg, label: cell.textContent.trim() };
+            }
+
+            const cls = (cell.className || '').toLowerCase();
+            const txt = (cell.textContent || '').trim().toLowerCase();
+            const dataAttr = Array.from(cell.attributes || []).map(a => `${a.name}=${a.value}`).join(' ').toLowerCase();
+            const combined = `${cls} ${txt} ${dataAttr}`;
+
+            if (combined.includes('off') || combined.includes('vyмк') || combined.includes('вимк') || txt === '0' || txt === '-') {
+                return { bg: 'rgba(239, 68, 68, 0.78)', label: cell.textContent.trim() || '−' };
+            }
+            if (combined.includes('half') || combined.includes('pos') || combined.includes('перем') || combined.includes('мож')) {
+                return { bg: 'rgba(245, 158, 11, 0.82)', label: cell.textContent.trim() || '~' };
+            }
+            if (combined.includes('on') || combined.includes('ввімк') || combined.includes('є') || txt === '1' || txt === '+') {
+                return { bg: 'rgba(34, 197, 94, 0.72)', label: cell.textContent.trim() || '+' };
+            }
+
+            if (tempContainer && cell.isConnected) {
+                const compBg = getComputedStyle(cell).backgroundColor;
+                if (compBg && compBg !== 'rgba(0, 0, 0, 0)' && compBg !== 'transparent') {
+                    return { bg: compBg, label: cell.textContent.trim() };
+                }
+            }
+
+            return { bg: 'rgba(100, 116, 139, 0.65)', label: cell.textContent.trim() };
+        }
+
+        function detectScheduleHeading(table, index) {
+            let cur = table ? table.previousElementSibling : null;
+            let steps = 0;
+            while (cur && steps < 5) {
+                const t = (cur.textContent || '').trim();
+                if (t && t.length <= 160 && !t.includes('У зв\'язку зі складною ситуацією')) {
+                    if (/на завтра|завтра/i.test(t)) return { title: t, isTomorrow: true };
+                    if (/на сьогодні|сьогодні|поточн/i.test(t)) return { title: t, isTomorrow: false };
+                    if (t.length <= 60) return { title: t, isTomorrow: index > 0 };
+                }
+                cur = cur.previousElementSibling;
+                steps++;
+            }
+
+            const parent = table ? table.parentElement : null;
+            if (parent && parent.previousElementSibling) {
+                const pt = (parent.previousElementSibling.textContent || '').trim();
+                if (/на завтра|завтра/i.test(pt)) return { title: pt.slice(0, 80), isTomorrow: true };
+            }
+
+            return index === 0
+                ? { title: 'Сьогодні', isTomorrow: false }
+                : { title: 'На завтра', isTomorrow: true };
+        }
+
+        function extractQueue11Schedules(html) {
+            const temp = document.createElement('div');
+            temp.style.position = 'fixed';
+            temp.style.left = '-99999px';
+            temp.style.top = '0';
+            temp.innerHTML = html;
+            document.body.appendChild(temp);
+
+            try {
+                const legendItems = [];
+                temp.querySelectorAll('*').forEach(el => {
+                    if (el.children.length === 0) {
+                        const t = el.textContent.trim();
+                        if (
+                            t.includes('Увімкнено') ||
+                            t.includes('Вимкнено') ||
+                            t.includes('перемикань') ||
+                            t.includes('Поточний час')
+                        ) {
+                            const prev = el.previousElementSibling;
+                            const bg = prev ? getComputedStyle(prev).backgroundColor : getComputedStyle(el).backgroundColor;
+                            if (!legendItems.some(x => x.text === t)) {
+                                legendItems.push({ text: t, bg });
+                            }
+                        }
+                    }
+                });
+
+                const schedules = [];
+                const tables = Array.from(temp.querySelectorAll('table'));
+
+                tables.forEach((table) => {
+                    const rows = Array.from(table.querySelectorAll('tr'));
+                    for (const row of rows) {
+                        const cells = Array.from(row.querySelectorAll('td, th'));
+                        if (cells.length < 4) continue;
+
+                        const firstTwo = cells.slice(0, 2).map(c => c.textContent.trim());
+                        if (!firstTwo.some(txt => /^1\.1\b/.test(txt))) continue;
+
+                        const slotCells = cells.length > 48 ? cells.slice(-48) : cells.slice(1);
+                        const values = slotCells.map(cell => {
+                            const styleInfo = inferStatusColor(cell, temp);
+                            return {
+                                bg: styleInfo.bg,
+                                text: styleInfo.label,
+                                rawText: cell.textContent.trim()
+                            };
+                        });
+
+                        const heading = detectScheduleHeading(table, schedules.length);
+                        schedules.push({
+                            title: heading.title,
+                            isTomorrow: heading.isTomorrow,
+                            values
+                        });
+                        break;
+                    }
+                });
+
+                if (!schedules.length) {
+                    const rows = Array.from(temp.querySelectorAll('tr'));
+                    rows.forEach((row) => {
+                        const cells = Array.from(row.querySelectorAll('td, th'));
+                        if (cells.length < 4) return;
+                        const firstTwo = cells.slice(0, 2).map(c => c.textContent.trim());
+                        if (!firstTwo.some(txt => /^1\.1\b/.test(txt))) return;
+
+                        const slotCells = cells.length > 48 ? cells.slice(-48) : cells.slice(1);
+                        const values = slotCells.map(cell => {
+                            const styleInfo = inferStatusColor(cell, temp);
+                            return {
+                                bg: styleInfo.bg,
+                                text: styleInfo.label,
+                                rawText: cell.textContent.trim()
+                            };
+                        });
+
+                        const heading = detectScheduleHeading(row.closest('table'), schedules.length);
+                        schedules.push({
+                            title: heading.title,
+                            isTomorrow: heading.isTomorrow,
+                            values
+                        });
+                    });
+                }
+
+                return { schedules, legendItems };
+            } finally {
+                temp.remove();
+            }
+        }
+
+        function buildSingleScheduleBlock(sched, nowMin) {
+            const block = document.createElement('div');
+            block.className = 'space-y-2';
+
+            if (sched.title) {
+                const label = document.createElement('div');
+                label.className = 'text-xs font-semibold uppercase tracking-wide ' + (sched.isTomorrow ? 'text-amber-300' : 'text-emerald-300');
+                label.textContent = sched.title;
+                block.appendChild(label);
+            }
+
+            const total = sched.values.length;
+            const slotsPerRow = 12; // 6 годин по 2 слоти (30 хв)
+            const parts = [];
+            for (let startIdx = 0; startIdx < total; startIdx += slotsPerRow) {
+                parts.push({
+                    items: sched.values.slice(startIdx, startIdx + slotsPerRow),
+                    startIdx
+                });
+            }
+
+            parts.forEach(({ items, startIdx }) => {
+                if (!items.length) return;
+
+                const fromStr = formatMinutesLabel(startIdx * 30);
+                const toStr = formatMinutesLabel((startIdx + items.length) * 30);
+
+                const table = document.createElement('table');
+                table.className = 'w-full border-collapse';
+
+                const valTr = document.createElement('tr');
+                const valLabelTd = document.createElement('td');
+                valLabelTd.className = 'px-2.5 py-1.5 font-semibold text-emerald-300 border border-slate-700/70 bg-slate-900/80 text-xs whitespace-nowrap w-36';
+                valLabelTd.textContent = `1.1 · ${fromStr}–${toStr}`;
+                valTr.appendChild(valLabelTd);
+
+                items.forEach((item, idx) => {
+                    const globalIdx = startIdx + idx;
+                    const tp = slotTimeParts(globalIdx);
+                    const isPast = !sched.isTomorrow && tp.endMin <= nowMin;
+                    const isCurrent = !sched.isTomorrow && tp.startMin <= nowMin && nowMin < tp.endMin;
+                    const isHourStart = tp.m === '00';
+
+                    const td = document.createElement('td');
+                    td.className = `compact-slot-td ${isHourStart ? 'hour-start' : ''} ${isPast ? 'past-slot' : ''} ${isCurrent ? 'current-slot' : ''}`.trim();
+                    td.style.backgroundColor = item.bg;
+
+                    td.innerHTML = `<span class="slot-time-box"><span class="slot-h">${tp.h}</span><span class="slot-m">${tp.m}</span></span>`;
+
+                    const statusLabel = item.rawText ? ` (${item.rawText})` : '';
+                    const stateSuffix = isPast ? ', минуло' : (isCurrent ? ', зараз' : '');
+                    td.title = `${tp.startStr}–${tp.endStr}${statusLabel}${stateSuffix}`;
+                    valTr.appendChild(td);
+                });
+
+                table.appendChild(valTr);
+                block.appendChild(table);
+            });
+
+            return block;
+        }
+
+        function buildCompact11View(data) {
+            const { schedules, legendItems } = data;
+            const nowMin = getNowMinutes();
+            const wrapper = document.createElement('div');
+            wrapper.className = 'w-full max-w-[700px] space-y-4';
+
+            const legendBar = document.createElement('div');
+            legendBar.className = 'flex flex-wrap items-center gap-4 text-xs text-slate-300';
+
+            if (legendItems.length > 0) {
+                legendItems.slice(0, 4).forEach(item => {
+                    const chip = document.createElement('span');
+                    chip.className = 'inline-flex items-center gap-1.5';
+                    const dot = document.createElement('span');
+                    dot.className = 'inline-block w-3.5 h-3.5 rounded-sm border border-white/20';
+                    if (item.bg && item.bg !== 'rgba(0, 0, 0, 0)' && item.bg !== 'transparent') {
+                        dot.style.backgroundColor = item.bg;
+                    } else {
+                        dot.className += ' bg-slate-500';
+                    }
+                    const txt = document.createElement('span');
+                    txt.textContent = item.text;
+                    chip.appendChild(dot);
+                    chip.appendChild(txt);
+                    legendBar.appendChild(chip);
+                });
+            } else {
+                legendBar.innerHTML = `
+                    <span class="inline-flex items-center gap-1.5"><span class="w-3.5 h-3.5 rounded-sm bg-emerald-500/70 inline-block"></span>Є світло</span>
+                    <span class="inline-flex items-center gap-1.5"><span class="w-3.5 h-3.5 rounded-sm bg-rose-500/80 inline-block"></span>Відключення</span>
+                    <span class="inline-flex items-center gap-1.5"><span class="w-3.5 h-3.5 rounded-sm bg-amber-500/80 inline-block"></span>Можливе перемикання</span>
+                `;
+            }
+
+            const pastNote = document.createElement('span');
+            pastNote.className = 'inline-flex items-center gap-1.5 text-slate-400';
+            pastNote.innerHTML = '<span class="w-3.5 h-3.5 rounded-sm bg-slate-600/40 border border-slate-500/40 inline-block"></span>Минулий час (затінено)';
+            legendBar.appendChild(pastNote);
+
+            wrapper.appendChild(legendBar);
+
+            schedules.forEach(sched => {
+                if (sched.values.length) {
+                    wrapper.appendChild(buildSingleScheduleBlock(sched, nowMin));
+                }
+            });
+
+            return wrapper;
+        }
+
+        function renderSchedule() {
+            const container = document.getElementById('content');
+            const btn = document.getElementById('toggle-queues-btn');
+            if (!rawScheduleHtml) return;
+
+            if (showAllQueues) {
+                if (btn) btn.textContent = 'Згорнути (1.1 · 30 хв)';
+                container.innerHTML = rawScheduleHtml;
+                return;
+            }
+
+            if (btn) btn.textContent = 'Показати все';
+
+            const data = extractQueue11Schedules(rawScheduleHtml);
+            if (!data.schedules.length) {
+                container.innerHTML = '<div class="text-amber-400">Не знайдено значень для черги 1.1. Натисни «Показати все» для перегляду повного графіка.</div>';
+                return;
+            }
+
+            container.innerHTML = '';
+            container.appendChild(buildCompact11View(data));
+        }
+
+        function toggleQueues() {
+            showAllQueues = !showAllQueues;
+            renderSchedule();
+        }
+
+        function collectMessages(node, acc) {
+            const list = acc || [];
+            if (!node) return list;
+            if (Array.isArray(node)) {
+                node.forEach(item => collectMessages(item, list));
+                return list;
+            }
+            if (typeof node === 'object') {
+                Object.entries(node).forEach(([key, val]) => {
+                    if (key.endsWith('_message') && typeof val === 'string' && val.trim()) {
+                        list.push(val.trim());
+                    } else if (val && typeof val === 'object') {
+                        collectMessages(val, list);
+                    }
+                });
+            }
+            return list;
+        }
+
+        function formatAddressResponse(rawText) {
+            try {
+                const messages = collectMessages(JSON.parse(rawText), []);
+                if (!messages.length) {
+                    return '<span class="text-slate-400">Активних повідомлень за адресою немає.</span>';
+                }
+                return '<div class="space-y-2">' + messages.map(msg =>
+                    `<div class="p-2.5 bg-slate-800/90 rounded-lg border border-slate-700/70 text-slate-100 leading-relaxed">${msg}</div>`
+                ).join('') + '</div>';
+            } catch (e) {
+                return rawText;
+            }
+        }
+
+        async function loadAddressInfo(retries) {
+            const maxRetries = retries || 3;
+            const container = document.getElementById('addr-content');
+            const badge = document.getElementById('addr-status');
+
+            let cached = null;
+            try {
+                const rawCache = localStorage.getItem(ADDR_CACHE_KEY);
+                if (rawCache) cached = JSON.parse(rawCache);
+            } catch (e) {}
+
+            if (cached) {
+                container.innerHTML = `<div class="text-xs text-amber-400/80 mb-2">Оновлюю... (показано кеш від ${cached.time})</div>${cached.html}`;
+            } else {
+                container.innerHTML = '<span class="text-slate-400 animate-pulse">Опитуємо сервер по адресі...</span>';
+            }
+
+            badge.textContent = 'Запит...';
+            badge.className = 'text-xs px-2.5 py-1 rounded bg-amber-900/50 text-amber-300';
+
+            const url = 'https://www.poe.pl.ua/customs/disconnectinforesult-cabinet.php';
+            const bodyPayload = 'disconn=%7B%22cityid%22%3A%2211389%22%2C%22streerid%22%3A%221015676%22%2C%22house%22%3A%223%22%7D';
+
+            for (let attempt = 1; attempt <= maxRetries; attempt++) {
+                try {
+                    if (attempt > 1) badge.textContent = `Спроба ${attempt}/${maxRetries}...`;
+
+                    const response = await fetchWithTimeout(url, {
+                        method: 'POST',
+                        headers: {
+                            'accept': 'application/json, text/javascript, */*; q=0.01',
+                            'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                            'x-requested-with': 'XMLHttpRequest'
+                        },
+                        body: bodyPayload,
+                        mode: 'cors',
+                        credentials: 'omit'
+                    }, 6000);
+
+                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+                    const rawText = await response.text();
+                    const formattedHtml = formatAddressResponse(rawText);
+                    const nowStr = new Date().toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+                    try {
+                        localStorage.setItem(ADDR_CACHE_KEY, JSON.stringify({ html: formattedHtml, time: nowStr }));
+                    } catch (e) {}
+
+                    container.innerHTML = formattedHtml;
+                    badge.textContent = `Оновлено о ${nowStr}`;
+                    badge.className = 'text-xs px-2.5 py-1 rounded bg-emerald-900/50 text-emerald-300';
+                    return;
+                } catch (error) {
+                    if (attempt < maxRetries) {
+                        await new Promise(res => setTimeout(res, 1500));
+                    } else {
+                        badge.textContent = 'Сервер тупить / Помилка';
+                        badge.className = 'text-xs px-2.5 py-1 rounded bg-red-900/50 text-red-300';
+                        container.innerHTML = cached
+                            ? `<div class="text-xs text-red-400 mb-2">Не вдалося оновити (${error.message}). Показано збережені дані від <b>${cached.time}</b>:</div>${cached.html}`
+                            : `<div class="text-red-400">Сервер не відповів після ${maxRetries} спроб (${error.message}).</div>`;
+                    }
+                }
+            }
+        }
+
+        async function loadSchedule() {
+            const container = document.getElementById('content');
+            const statusBadge = document.getElementById('status');
+
+            statusBadge.textContent = 'Завантаження...';
+            statusBadge.className = 'text-xs px-2.5 py-1 rounded bg-amber-900/50 text-amber-300';
+
+            try {
+                const response = await fetchWithTimeout('https://www.poe.pl.ua/customs/dynamicgpv-info.php?id=1', {
+                    method: 'GET',
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' }
+                }, 8000);
+
+                if (!response.ok) throw new Error(`Помилка сервера: ${response.status}`);
+
+                rawScheduleHtml = await response.text();
+                renderSchedule();
+
+                const nowStr = new Date().toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit' });
+                statusBadge.textContent = `Оновлено о ${nowStr}`;
+                statusBadge.className = 'text-xs px-2.5 py-1 rounded bg-emerald-900/50 text-emerald-300';
+            } catch (error) {
+                container.innerHTML = `<div class="text-red-400 p-3 bg-red-950/30 rounded border border-red-900/50"><strong>Помилка завантаження графіка:</strong> ${error.message}</div>`;
+                statusBadge.textContent = 'Помилка';
+                statusBadge.className = 'text-xs px-2.5 py-1 rounded bg-red-900/50 text-red-300';
+            }
+        }
+
+        function loadAll() {
+            loadSchedule();
+            loadAddressInfo();
+        }
+
+        loadAll();
+    </script>
+</body>
+</html>
